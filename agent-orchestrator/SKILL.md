@@ -147,19 +147,28 @@ D="$SKILL_DIR/scripts/dispatch.sh"
   before closing a timed-out writer or pi reader. The run record marks successful closure with
   `herdr_closed=1`. Dispatch closes a new tab on startup failure, including `AGENT_BLOCKED_AT_START`
   and `HERDR_TAB_NO_PANE`. If that close fails and the receipt lacked a pane, `--close` can retry using
-  the recorded workspace, tab ID and label. Writers keep their tab after other closeouts and record
-  `herdr_workspace`, `herdr_tab`, `herdr_pane`, agent name, worktree path, branch, agent kind and model. On INT or TERM,
+  the recorded workspace, tab ID and label. Writers record `herdr_workspace`, `herdr_tab`, `herdr_pane`, agent name,
+  worktree path, branch, agent kind and model. A Codex writer whose final outcome is `pass` (after the source and
+  sibling audit) is suspended: dispatch records its session as `codex_session=<uuid>`, closes its tab
+  (`herdr_closed=1`, note `SUSPENDED`) and frees the process, about 55 MB per idle agent (measured 2026-11-29).
+  A failed close records `SUSPEND_FAILED` and keeps the tab. Other writers (pi, or a Codex writer that failed,
+  blocked or stalled) keep their tab for inspection and are never cold-resumed. On INT or TERM,
   dispatch sends Ctrl+C to the run pane when available before closing the tab.
-- Send-backs to a coder use `--resume <author-run-label>` with a new run label. Dispatch requires a recorded
-  herdr writer with a live tab and an idle or done agent in the recorded pane, and reuses that tab, pane,
-  worktree and branch. A missing tab reports `RESUME_REFUSED:tab_gone`. Pass the original source checkout
+- Send-backs to a coder use `--resume <author-run-label>` with a new run label. A suspended Codex writer is
+  restarted with `codex resume <codex_session>` in a new tab rooted at the recorded worktree and branch. Before the
+  prompt, the saved rollout must exist with every turn on Terra; herdr reports no session for a resumed codex until
+  it is prompted (measured), so after the prompt dispatch checks that the run's transcript is that session
+  (`SESSION_CHANGED`) and that every turn, including the new one, is Terra (`RESUMED_MODEL_MISMATCH`).
+  Another running writer in the same worktree refuses with `RESUME_REFUSED:run_in_progress`. A writer whose tab
+  is still open needs an idle or done agent in the recorded pane, and dispatch reuses that tab and pane. A closed
+  tab that was not `SUSPENDED` reports `RESUME_REFUSED:tab_gone`. Pass the original source checkout
   as `--cwd`. The new brief has its own run marker, timeout, report
   and audit. The record includes `resumed_from`.
-  Dispatch verifies the recorded model and all turn models in the live Codex session rollout before prompting; any non-Terra turn refuses resume. A previous
+  For an open tab, dispatch verifies the recorded model and all turn models in the live Codex session rollout before prompting; any non-Terra turn refuses resume. A previous
   `MODEL_UNVERIFIED` record or an unavailable live model (including pi) refuses resume. A refusal exits
   non-zero with `RESUME_REFUSED:<cause>`.
-- Before launching a new writer, dispatch closes the oldest idle writer tabs in the same round until
-  at most four remain. Working and blocked agents stay open. Each closure appears as `CLOSED_IDLE <label>`
+- Before launching a new writer, dispatch closes the oldest idle writer tabs still open in the same round
+  (pi, or Codex writers that did not pass) until at most four remain. Working and blocked agents stay open. Each closure appears as `CLOSED_IDLE <label>`
   in the new run's note.
 - `--via exec --access write` runs directly in the supplied `--cwd`, with no worktree creation or source or sibling
   audit. The orchestrator must pass a worktree it created itself, as it does for skill development.

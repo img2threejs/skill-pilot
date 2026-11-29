@@ -446,6 +446,7 @@ snapshot_pi_state() (
 st=$(date +%s); rc=0; real_model=$model; where=$cwd; detail=; workspace=; tab=; tab_label=$label; pane=; branch=; trust_accepted=
 scratch= qa_wrapper_dir= events= stalled= transcript= mcp_builtin_on= mcp_failure= pane_exited= response= run_pid=
 resume=${o[--resume]:-} target=dispatch-$st-$$ herdr_closed= herdr_started= closed_idle= creating_tab=
+codex_session= cold_resume= run_session=
 requested_model=$model
 [[ $agent == pi && $model != */* ]] && requested_model=minimax/$model
 
@@ -590,6 +591,7 @@ stage_run_record() {
   fi
   [[ -n $resume ]] && fields+=("resumed_from=$resume")
   [[ -n $herdr_closed ]] && fields+=("herdr_closed=$herdr_closed")
+  [[ -n $codex_session ]] && fields+=("codex_session=$codex_session")
   # Tool responses and filesystem-derived diagnostics are also confined to one record line.
   print -rl -- "${(@)fields//[[:cntrl:]]/ }" > "$record_tmp"
 }
@@ -656,7 +658,7 @@ close_herdr_tab() {
   local -a pane_target=()
   if [[ -n $tab && -z $herdr_closed ]]; then
     # A fresh tab receipt identifies the tab even if it omitted a usable root pane.
-    if [[ -n $pane || -n $resume ]]; then pane_target=("$pane"); fi
+    if [[ -n $pane || ( -n $resume && -z $cold_resume ) ]]; then pane_target=("$pane"); fi
     if result=$(close_dispatch_tab "$tab" "$workspace" "$tab_label" "${pane_target[@]}"); then
       herdr_closed=1
     else
@@ -938,7 +940,7 @@ codex_turn_model() {
 }
 
 validate_resume_agent() {
-  local session_id rollout live_model
+  local session_id
   call_herdr tab get "$saved_tab"
   [[ $herdr_error != tab_not_found ]] || refuse_resume tab_gone
   [[ -z $herdr_error ]] || refuse_resume "$herdr_error"
@@ -954,6 +956,11 @@ validate_resume_agent() {
   [[ $agent == codex ]] || refuse_resume model_mismatch
   session_id=$(jq -er '.result.agent.agent_session | select(.agent == "codex" and .kind == "id") |
     .value | select(test("^[0-9a-fA-F-]{36}$"))' "$response" 2>/dev/null) || refuse_resume model_mismatch
+  validate_codex_rollout "$session_id"
+}
+
+validate_codex_rollout() {
+  local session_id=$1 rollout live_model
   rollout=$(find "${CODEX_HOME:-$HOME/.codex}/sessions" -type f -name "rollout-*-$session_id.jsonl" -print -quit 2>/dev/null)
   [[ -n $rollout ]] || refuse_resume model_mismatch
   live_model=$(codex_turn_model "$session_id" < "$rollout")
@@ -1021,9 +1028,20 @@ if (( ${+o[--resume]} )); then
   saved_pane=$(kv_value "$record" herdr_pane)
   saved_where=$(kv_value "$record" where)
   saved_branch=$(kv_value "$record" branch)
-  [[ -n $saved_tab && $(kv_value "$record" herdr_closed) != 1 ]] || refuse_resume tab_gone
-  [[ -n $saved_workspace && -n $saved_tab_label ]] || refuse_resume tab_changed
-  [[ -n $saved_target && -n $saved_pane ]] || refuse_resume agent_missing
+  if [[ $(kv_value "$record" herdr_closed) == 1 ]]; then
+    # A suspended Codex writer restarts from its saved session in a new tab.
+    cold_resume=$(kv_value "$record" codex_session)
+    [[ $agent == codex && $cold_resume =~ '^[0-9a-fA-F-]{36}$' && $(kv_value "$record" outcome) == pass &&
+       " $(kv_value "$record" note) " == *" SUSPENDED "* ]] || refuse_resume tab_gone
+    for other in "$round/runs/"*.kv(N); do
+      [[ $other != "$base.kv" && $(kv_value "$other" outcome) == running && $(kv_value "$other" access) == write &&
+         $(kv_value "$other" where) == "$saved_where" ]] && refuse_resume run_in_progress
+    done
+  else
+    [[ -n $saved_tab ]] || refuse_resume tab_gone
+    [[ -n $saved_workspace && -n $saved_tab_label ]] || refuse_resume tab_changed
+    [[ -n $saved_target && -n $saved_pane ]] || refuse_resume agent_missing
+  fi
 fi
 
 if [[ $via == herdr ]]; then
@@ -1033,17 +1051,21 @@ if [[ $via == herdr ]]; then
   response=$base.herdr.json
   : > "$log"
   if [[ -n $resume ]]; then
-    validate_resume_agent
+    if [[ -n $cold_resume ]]; then validate_codex_rollout "$cold_resume"; else validate_resume_agent; fi
     [[ $(kv_value "$record" herdr_source) == "$repo_top" ]] || refuse_resume source_mismatch
     [[ -n $saved_where && ${saved_where:A} == "$il/"* && -n $saved_branch ]] &&
       [[ $(git -C "$saved_where" branch --show-current 2>/dev/null) == "$saved_branch" &&
          $(git -C "$saved_where" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ==
          "$(git -C "$repo_top" rev-parse --path-format=absolute --git-common-dir)" ]] ||
       refuse_resume worktree_changed
-    workspace=$saved_workspace tab=$saved_tab tab_label=$saved_tab_label
-    target=$saved_target pane=$saved_pane where=$saved_where branch=$saved_branch
-    herdr_started=$(kv_value "$record" herdr_started)
-  else
+    where=$saved_where branch=$saved_branch
+    write_running_record || exit 2
+    if [[ -z $cold_resume ]]; then
+      workspace=$saved_workspace tab=$saved_tab tab_label=$saved_tab_label
+      target=$saved_target pane=$saved_pane herdr_started=$(kv_value "$record" herdr_started)
+    fi
+  fi
+  if [[ -z $resume || -n $cold_resume ]]; then
     # Wait for the bounded transaction to record a successful create and release its lock.
     home_signal=0
     trap 'home_signal=130' INT
@@ -1247,7 +1269,7 @@ elif (( rc == 0 )); then
   typeset -F SECONDS
   deadline=$(( SECONDS + tmo ))
   brief_delivered=
-  if [[ -z $resume ]]; then
+  if [[ -z $resume || -n $cold_resume ]]; then
     call_herdr workspace get "$workspace"
     if [[ -n $herdr_error ]] || ! jq -e --argjson home "$home" '
       .result.workspace | .workspace_id == $home.workspace_id and .label == $home.label' "$response" >/dev/null; then
@@ -1264,7 +1286,7 @@ elif (( rc == 0 )); then
   if [[ -n $tab && -z $pane ]]; then
     rc=1; detail=HERDR_TAB_NO_PANE
     [[ -f $response ]] && cat "$response" >> "$log"
-  elif [[ -z $tab || ( -z $resume && -n $herdr_error ) ]]; then
+  elif [[ -z $tab || ( ( -z $resume || -n $cold_resume ) && -n $herdr_error ) ]]; then
     rc=1; detail=HERDR_TAB_CREATE_FAILED
     [[ -n $herdr_error ]] && detail="$detail $herdr_error"
     [[ -f $response ]] && cat "$response" >> "$log"
@@ -1309,7 +1331,8 @@ elif (( rc == 0 )); then
     fi
   else
     herdr_error=
-    if [[ -z $resume && $agent == codex ]]; then
+    if [[ -z $resume || -n $cold_resume ]] && [[ $agent == codex ]]; then
+      [[ -n $cold_resume ]] && margs=(resume "$cold_resume" "${margs[@]}")
       if codex_mcp_flags 2>> "$log"; then
         margs+=("${mcp_args[@]}")
         [[ $mode == read || $mode == qa ]] && margs+=(-s workspace-write "${qa_flags[@]}" "${scratch_args[@]}")
@@ -1317,7 +1340,7 @@ elif (( rc == 0 )); then
         herdr_error=CODEX_MCP_LIST_FAILED:$mcp_failure
       fi
     fi
-    if [[ -z $resume && -z $herdr_error ]]; then
+    if [[ -z $resume || -n $cold_resume ]] && [[ -z $herdr_error ]]; then
       if herdr_agent_start_fits "$agent" "${margs[@]}"; then
         call_herdr agent start "$target" --kind "$agent" --pane "$pane" -- "${margs[@]}"
       else
@@ -1349,7 +1372,10 @@ elif (( rc == 0 )); then
         [[ -n $startup_wait_retried ]] && break
       done
     fi
-    if [[ -n $resume ]]; then validate_resume_agent; fi
+    if [[ -n $resume && -z $herdr_error ]]; then
+      # herdr reports no agent_session for a resumed codex until it is prompted; the transcript check below covers it.
+      [[ -n $cold_resume ]] || validate_resume_agent
+    fi
     integer remaining_ms
     remaining_ms=$(( (deadline - SECONDS) * 1000 ))
     if [[ $herdr_error == timeout ]]; then
@@ -1388,7 +1414,7 @@ elif (( rc == 0 )); then
   if [[ $mode == read || $mode == qa ]]; then
     save_reader_report
     close_herdr_tab
-  elif [[ -z $stalled ]] && { (( rc == 124 || rc == 137 )) || [[ -z $resume && $rc != 0 && -z $brief_delivered ]]; }; then
+  elif [[ -z $stalled ]] && { (( rc == 124 || rc == 137 )) || [[ ( -z $resume || -n $cold_resume ) && $rc != 0 && -z $brief_delivered ]]; }; then
     close_herdr_tab
   fi
   if [[ $agent == codex && -f $base.launch ]]; then
@@ -1397,6 +1423,19 @@ elif (( rc == 0 )); then
       detected_model=$(head -n "$transcript_marker_line" "$transcript" | codex_turn_model)
     fi
     if valid_model "$detected_model"; then real_model=$detected_model; else detail="$detail MODEL_UNVERIFIED"; fi
+  fi
+  if [[ $agent == codex && $mode == write && -n $transcript ]]; then
+    run_session=${${transcript:t:r}: -36}
+    [[ $run_session =~ '^[0-9a-fA-F-]{36}$' ]] || run_session=
+  fi
+  if [[ -n $cold_resume && -n $brief_delivered ]]; then
+    if [[ $run_session != "$cold_resume" ]]; then
+      (( rc == 0 )) && rc=1
+      detail="$detail SESSION_CHANGED"
+    elif ! ( validate_codex_rollout "$cold_resume" ) 2>> "$log"; then
+      (( rc == 0 )) && rc=1
+      detail="$detail RESUMED_MODEL_MISMATCH"
+    fi
   fi
   rm -f -- "$base.launch" "$response"
   if [[ $mode == write ]]; then
@@ -1449,4 +1488,13 @@ if [[ -n $branch ]]; then
 fi
 [[ -n $stalled && $outcome != error ]] && outcome=stalled
 [[ $real_model != "$requested_model" ]] && note="$note requested=$model"
+# A passing Codex writer is closed rather than left idle; --resume restarts it from codex_session.
+if [[ $outcome == pass && -n $run_session && -n $tab && -z $herdr_closed ]]; then
+  if suspend_result=$(close_dispatch_tab "$tab" "$workspace" "$tab_label" "$pane"); then
+    herdr_closed=1 codex_session=$run_session note="$note SUSPENDED"
+  else
+    note="$note SUSPEND_FAILED"
+  fi
+  print -r -- "$suspend_result" >> "$log"
+fi
 exit 0
