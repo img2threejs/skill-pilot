@@ -90,7 +90,7 @@ D="$SKILL_DIR/scripts/dispatch.sh"
 - The owner watches agents in herdr. Dispatch probes the server before launch and records
   `HERDR_NOT_RUNNING` if the connection is refused.
 - Each project root gets a dedicated, skill-owned herdr workspace. Dispatch records its workspace ID,
-  label, cwd and creation time in `<skill dir>/state/herdr-home.json`, outside Git, keyed by the canonical
+  label, cwd and creation time in `${XDG_STATE_HOME:-~/.local/state}/agent-orchestrator/herdr-home.json`, outside Git (the skill dir is a symlink into skill-pilot), keyed by the canonical
   project root. A mkdir lock serializes
   provisioning. Dispatch reuses the recorded workspace when its ID and label both match the live listing.
   Otherwise it creates a background workspace rooted at the project root and atomically saves its identity.

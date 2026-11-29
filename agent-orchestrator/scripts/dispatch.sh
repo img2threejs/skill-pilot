@@ -866,7 +866,7 @@ call_herdr() {
 
 ensure_herdr_home() (
   zmodload zsh/system || return 1
-  local state_dir=${DISPATCH_HERDR_STATE_DIR:-$skill_dir/state}
+  local state_dir=${DISPATCH_HERDR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-orchestrator}
   local state_file lock owner own_lock anchor listing saved created id state project_hash pending
   local -a owners
   local -i start=$SECONDS stale_after=15 mtime status_code
