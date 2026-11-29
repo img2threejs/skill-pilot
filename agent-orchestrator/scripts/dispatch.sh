@@ -1,8 +1,8 @@
 #!/bin/zsh
 # Run one external agent for an orchestrated round and capture evidence.
 #
-# dispatch.sh --round <round_dir> --label <name> --agent codex|pi --model <id> [--effort low|medium|high|xhigh]
-#             --access write|read [--via herdr|exec] --cwd <git_dir> --brief <file> --phase <phase> [--timeout <sec>] [--resume <label>]
+# dispatch.sh --round <round_dir> --label <name> --agent codex|pi [--model <id>] [--effort low|medium|high|xhigh]
+#             --access write|read|qa [--via herdr|exec] --cwd <git_dir> --brief <file> --phase <phase> [--timeout <sec>] [--resume <label>]
 #             [--stall <min>] [--herdr-home <label>] [--il <project_root>] [--keep-tmp]
 # dispatch.sh --home --il <project_root> [--herdr-home <label>] [--focus]
 #   Starts herdr if needed, ensures the project's workspace (label defaults to the project
@@ -318,7 +318,7 @@ if (( ${+o[--cleanup]} )); then
     if [[ $mode == write && ${where:t} == *-wt-* ]]; then
       branch=$(git -C "$where" symbolic-ref -q --short HEAD) || { echo "kept $where: detached"; (( ++kept )); continue; }
       [[ $branch == agent/* ]] || { echo "kept $where: branch $branch is not an agent branch"; (( ++kept )); continue; }
-    elif [[ $mode == read && ${where:t} == *-rv-* ]]; then
+    elif [[ ( $mode == read || $mode == qa ) && ${where:t} == *-rv-* ]]; then
       git -C "$where" symbolic-ref -q HEAD >/dev/null && { echo "kept $where: not detached"; (( ++kept )); continue; }
       branch=
     else
@@ -362,8 +362,14 @@ home_mode=${+o[--home]}
 if (( home_mode )); then
   label=home agent= model= cwd=$PWD
 else
-for k in round label agent model access cwd brief phase; do [[ -n ${o[--$k]:-} ]] || { echo "missing --$k" >&2; exit 2; }; done
-round=${o[--round]:a} label=${o[--label]} agent=${o[--agent]} model=${o[--model]} effort=${o[--effort]:-medium}
+for k in round label agent access cwd brief phase; do [[ -n ${o[--$k]:-} ]] || { echo "missing --$k" >&2; exit 2; }; done
+round=${o[--round]:a} label=${o[--label]} agent=${o[--agent]} model=${o[--model]:-} effort=${o[--effort]:-medium}
+if [[ $agent == codex ]]; then
+  (( ${+o[--model]} )) || model=gpt-6.1-terra
+  [[ $model == gpt-6.1-terra ]] || { print -ru2 -- "unsupported Codex model: $model (required: gpt-6.1-terra)"; exit 2; }
+else
+  [[ -n $model ]] || { print -ru2 -- "missing --model"; exit 2; }
+fi
 mode=${o[--access]} via=${o[--via]-herdr} cwd=${o[--cwd]:a} phase=${o[--phase]} tmo=${o[--timeout]:-1200}
 valid_round "${o[--round]}" || { usage_error --round 'expected a safe round directory name'; exit 2; }
 valid_label "$label" || { usage_error --label 'expected a safe identifier'; exit 2; }
@@ -376,7 +382,8 @@ if (( ${+o[--resume]} )) && ! valid_label "${o[--resume]}"; then
 fi
 [[ ${o[--cwd]} != *[[:cntrl:]]* && ${cwd:A} != *[[:cntrl:]]* ]] || { usage_error --cwd 'expected a path without control characters'; exit 2; }
 case $agent in codex|pi) ;; *) usage_error --agent 'expected codex or pi'; exit 2 ;; esac
-case $mode in read|write) ;; *) usage_error --access 'expected read or write'; exit 2 ;; esac
+case $mode in read|write|qa) ;; *) usage_error --access 'expected read, write or qa'; exit 2 ;; esac
+[[ $agent != pi || $mode != qa ]] || { usage_error --access 'qa requires codex'; exit 2; }
 case $via in exec|herdr) ;; *) usage_error --via 'expected exec or herdr'; exit 2 ;; esac
 if [[ $via == herdr ]]; then
   stall_min=${o[--stall]:-${DISPATCH_STALL_MIN:-8}}
@@ -437,7 +444,7 @@ snapshot_pi_state() (
     -o \( -type f -o -type l \) -print0 | xargs -0 stat -f '%N %z %m %i' | LC_ALL=C sort | shasum
 )
 st=$(date +%s); rc=0; real_model=$model; where=$cwd; detail=; workspace=; tab=; tab_label=$label; pane=; branch=; trust_accepted=
-scratch= events= stalled= transcript= mcp_builtin_on= mcp_failure= pane_exited= response= run_pid=
+scratch= qa_wrapper_dir= events= stalled= transcript= mcp_builtin_on= mcp_failure= pane_exited= response= run_pid=
 resume=${o[--resume]:-} target=dispatch-$st-$$ herdr_closed= herdr_started= closed_idle= creating_tab=
 requested_model=$model
 [[ $agent == pi && $model != */* ]] && requested_model=minimax/$model
@@ -601,6 +608,9 @@ write_running_record() {
 
 finish_run() {
   trap '' INT TERM
+  if [[ -n $qa_wrapper_dir ]]; then
+    chmod u+w "$qa_wrapper_dir" && rm -rf -- "$qa_wrapper_dir" || print -ru2 -- "QA_WRAPPER_CLEANUP_FAILED: $qa_wrapper_dir"
+  fi
   if (( $1 != 0 )) || [[ $outcome == running ]]; then
     rc=$1
     outcome=error
@@ -698,7 +708,7 @@ abort_run() {
     herdr pane send-keys "$pane" ctrl+c >> "$log" 2>&1 || detail="$detail HERDR_INTERRUPT_FAILED"
     read_herdr_log
   fi
-  if [[ $mode == read ]]; then save_reader_report; fi
+  if [[ $mode == read || $mode == qa ]]; then save_reader_report; fi
   close_herdr_tab
   detail="ABORTED${detail:+ ${detail# }}"
   if [[ -n $response && -s $response.err ]]; then cat "$response.err" >> "$log"; fi
@@ -948,6 +958,12 @@ validate_resume_agent() {
   [[ -n $rollout ]] || refuse_resume model_mismatch
   live_model=$(codex_turn_model "$session_id" < "$rollout")
   [[ $live_model == "$requested_model" ]] || refuse_resume model_mismatch
+  jq -Rne --arg id "$session_id" --arg model "$requested_model" '
+    [inputs | try fromjson catch null] as $events |
+    all($events[]; type == "object") and
+    any($events[]; .type == "session_meta" and .payload.id == $id) and
+    ([$events[] | select(.type == "turn_context") | .payload.model] as $models |
+      ($models | length) > 0 and all($models[]; . == $model))' < "$rollout" >/dev/null || refuse_resume model_mismatch
 }
 
 idle_writer_tab() {
@@ -995,6 +1011,7 @@ if (( ${+o[--resume]} )); then
   [[ $(kv_value "$record" launcher) == herdr && $(kv_value "$record" access) == write ]] ||
     refuse_resume not_herdr_writer
   [[ $(kv_value "$record" agent) == "$agent" ]] || refuse_resume agent_mismatch
+  [[ $agent != codex ]] || ! awk -F= '$1 == "model" && $2 != "gpt-6.1-terra" { found=1 } END { exit !found }' "$record" || refuse_resume model_mismatch
   [[ $(kv_value "$record" model) == "$requested_model" &&
      " $(kv_value "$record" note) " != *" MODEL_UNVERIFIED "* ]] || refuse_resume model_mismatch
   saved_workspace=$(kv_value "$record" herdr_workspace)
@@ -1052,8 +1069,8 @@ if [[ $via == herdr ]]; then
   rm -f -- "$response"
 fi
 
-scratch_args=(); pi_prefix=()
-if [[ $mode == read ]] && (( rc == 0 )); then
+scratch_args=(); pi_prefix=(); qa_flags=()
+if [[ $mode == read || $mode == qa ]] && (( rc == 0 )); then
   runs=$round/runs
   scratch_path=${runs:A}/$label.tmp
   [[ ! -e $scratch_path && ! -L $scratch_path ]] || { echo "stale tmp dir: $scratch_path" >&2; exit 2; }
@@ -1084,15 +1101,37 @@ EOF
     pi_before=$(snapshot_pi_state "$pi_state")
   fi
   scratch_args=(--add-dir "$scratch")
+  if [[ $mode == qa ]]; then
+    qa_flags=(-c sandbox_workspace_write.network_access=true)
+    for dir in "$HOME/.agent-device" "$HOME/Library/Developer" "$HOME/.android" "$HOME/Library/Logs/CoreSimulator"; do
+      [[ -d $dir ]] && scratch_args+=(--add-dir "$dir")
+    done
+    qa_path="$skill_dir/scripts/qa-guard/bin:$PATH"
+    qa_zdotdir="$skill_dir/scripts/qa-guard"
+    qa_shell_flags=(-c allow_login_shell=false -c features.shell_snapshot=false
+      -c "shell_environment_policy.set.PATH=$(jq -Rn --arg v "$qa_path" '$v')"
+      -c "shell_environment_policy.set.DISPATCH_QA_PATH=$(jq -Rn --arg v "$qa_path" '$v')"
+      -c "shell_environment_policy.set.ZDOTDIR=$(jq -Rn --arg v "$qa_zdotdir" '$v')"
+      -c 'shell_environment_policy.set.SHELL="/bin/zsh"')
+    real_codex=$(whence -p codex) || { print -ru2 -- 'codex not found'; exit 2; }
+    qa_wrapper_dir=$(mktemp -d /tmp/dispatch-qa.XXXXXXXX) || exit 2
+    qa_wrapper=$qa_wrapper_dir/codex
+    { print -r -- '#!/bin/zsh'; print -rn -- 'exec '; printf '%q ' "$real_codex" "${qa_shell_flags[@]}"; print -r -- '"$@"'; } > "$qa_wrapper" || exit 2
+    chmod 555 "$qa_wrapper" "$qa_wrapper_dir" || exit 2
+  fi
   before=$(snapshot "$where")
 fi
 
 if [[ $via == exec ]]; then
+  qa_exec_prefix=()
+  [[ $mode == qa ]] && qa_exec_prefix=(env "PATH=$qa_path" "DISPATCH_QA_PATH=$qa_path" "ZDOTDIR=$qa_zdotdir" "SHELL=/bin/zsh")
+  codex_command=codex
+  [[ $mode == qa ]] && codex_command=$qa_wrapper
   [[ -n $scratch ]] && export TMPDIR=$scratch
   case $agent in
     codex) if codex_mcp_flags 2> "$log"; then
-             timeout -k 30 $tmo codex exec --skip-git-repo-check -C $cwd -m $model -c model_reasoning_effort=$effort \
-               "${mcp_args[@]}" -s workspace-write $scratch_args -o $out "$brief" < /dev/null >> $log 2>&1 &
+             timeout -k 30 $tmo ${(@)qa_exec_prefix} "$codex_command" exec --skip-git-repo-check -C $cwd -m $model -c model_reasoning_effort=$effort \
+               "${mcp_args[@]}" "${qa_flags[@]}" -s workspace-write $scratch_args -o $out "$brief" < /dev/null >> $log 2>&1 &
              run_pid=$!
              wait "$run_pid"; rc=$? run_pid=
              detected_model=$(grep -m1 '^model:' $log | awk '{print $2}')
@@ -1100,7 +1139,7 @@ if [[ $via == exec ]]; then
            else
              rc=1; detail=CODEX_MCP_LIST_FAILED:$mcp_failure
            fi ;;
-    pi)    tools=(); [[ $mode == read ]] && tools=(--tools read,bash)
+    pi)    tools=(); [[ $mode == read || $mode == qa ]] && tools=(--tools read,bash)
            real_model=$requested_model
            events=$base.events.jsonl
            ( cd $cwd && exec timeout -k 30 $tmo "${pi_prefix[@]}" pi -p --mode json --no-session --model $model $tools "$brief" < /dev/null > $events 2> $log ) &
@@ -1164,11 +1203,12 @@ elif (( rc == 0 )); then
   fi
   run_marker="dispatch-run: $label-$st-$$"
   tab_env=()
-  if [[ $mode == read ]]; then
+  if [[ $mode == read || $mode == qa ]]; then
     if [[ $agent == codex ]]; then
       report=$scratch/REPORT.md
       brief="$brief"$'\n\n'"Write your final report to $report (do not create or edit any file in the checkout)."
       tab_env=(--env "TMPDIR=$scratch")
+      [[ $mode == qa ]] && tab_env+=(--env "PATH=$qa_path" --env "DISPATCH_QA_PATH=$qa_path" --env "DISPATCH_QA_CODEX_WRAPPER=$qa_wrapper" --env "ZDOTDIR=$qa_zdotdir" --env "SHELL=/bin/zsh")
     else
       run_token=$st-$$
       run_marker="dispatch-run: $run_token"
@@ -1272,7 +1312,7 @@ elif (( rc == 0 )); then
     if [[ -z $resume && $agent == codex ]]; then
       if codex_mcp_flags 2>> "$log"; then
         margs+=("${mcp_args[@]}")
-        [[ $mode == read ]] && margs+=(-s workspace-write "${scratch_args[@]}")
+        [[ $mode == read || $mode == qa ]] && margs+=(-s workspace-write "${qa_flags[@]}" "${scratch_args[@]}")
       else
         herdr_error=CODEX_MCP_LIST_FAILED:$mcp_failure
       fi
@@ -1345,7 +1385,7 @@ elif (( rc == 0 )); then
     [[ -n $herdr_error ]] && detail="$detail HERDR_INTERRUPT_FAILED"
   fi
   [[ -n $pane ]] && read_herdr_log
-  if [[ $mode == read ]]; then
+  if [[ $mode == read || $mode == qa ]]; then
     save_reader_report
     close_herdr_tab
   elif [[ -z $stalled ]] && { (( rc == 124 || rc == 137 )) || [[ -z $resume && $rc != 0 && -z $brief_delivered ]]; }; then
@@ -1365,7 +1405,7 @@ elif (( rc == 0 )); then
   fi
 fi
 
-if [[ $mode == read && $via == exec ]]; then
+if [[ ( $mode == read || $mode == qa ) && $via == exec ]]; then
   save_reader_report
 elif [[ $mode == write && -n $events ]]; then
   extract_pi_report

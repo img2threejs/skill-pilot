@@ -1,0 +1,30 @@
+#!/bin/sh
+guard_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+real=
+old_ifs=$IFS; IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || dir=.
+  dir=$(CDPATH= cd -- "$dir" 2>/dev/null && pwd -P) || continue
+  [ "$dir" = "$guard_dir" ] && continue
+  if [ -x "$dir/adb" ]; then real=$dir/adb; break; fi
+done
+IFS=$old_ifs
+target=${ANDROID_SERIAL-} command= expect=
+for arg do
+  if [ "$expect" = target ]; then target=$arg; expect=; continue; fi
+  if [ "$expect" = value ]; then expect=; continue; fi
+  case $arg in
+    -s) expect=target;;
+    -H|-P|-L) expect=value;;
+    -s?*) target=${arg#-s};;
+    -*) :;;
+    *) command=$arg; break;;
+  esac
+done
+[ -z "$expect" ] || { echo 'QA_GUARD: missing adb option value' >&2; exit 3; }
+case $command in
+  devices|start-server|kill-server|version) :;;
+  *) case $target in emulator-*) :;; *) echo 'QA_GUARD: adb target must be an emulator' >&2; exit 3;; esac;;
+esac
+[ -n "$real" ] || { echo 'QA_GUARD: real adb not found' >&2; exit 127; }
+exec "$real" "$@"
