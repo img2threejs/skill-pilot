@@ -1,0 +1,80 @@
+#!/bin/sh
+guard_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+real= real_adb=
+old_ifs=$IFS; IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || dir=.
+  dir=$(CDPATH= cd -- "$dir" 2>/dev/null && pwd -P) || continue
+  [ "$dir" = "$guard_dir" ] && continue
+  [ -n "$real" ] || { [ ! -x "$dir/agent-device" ] || real=$dir/agent-device; }
+  [ -n "$real_adb" ] || { [ ! -x "$dir/adb" ] || real_adb=$dir/adb; }
+done
+IFS=$old_ifs
+deny() { echo "QA_GUARD: $*" >&2; exit 3; }
+allowed() { case ",$1," in *",$2,"*) return 0;; *) return 1;; esac; }
+apps=${DISPATCH_QA_APPS-co.camra.timeshel,Timeshel,com.apple.Preferences,com.apple.mobileslideshow,com.android.settings}
+command= app= platform= expect= selected= ambiguous=
+for arg do
+  if [ "$expect" = platform ]; then platform=$arg; expect=; continue; fi
+  case $arg in --platform) expect=platform;; --platform=*) platform=${arg#*=};; esac
+done
+adb_devices=
+[ -z "$real_adb" ] || adb_devices=$("$real_adb" devices 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $1 }')
+check_target() {
+  [ -n "$1" ] || deny "missing device value"
+  selected=1
+  case $1 in emulator-*) :;; *)
+    for serial in $adb_devices; do [ "$1" != "$serial" ] || deny "physical Android device: $1"; done;; esac
+  if [ "$2" = serial ]; then
+    case $1 in emulator-*) :;; *) deny "serial is not an emulator: $1";; esac
+  fi
+  if [ "${DISPATCH_QA_DEVICES+x}" = x ]; then
+    allowed "$DISPATCH_QA_DEVICES" "$1" || deny "device is not allowed: $1"
+  fi
+  if [ "$platform" = android ]; then
+    case $1 in emulator-*) :;; *)
+      if [ "${DISPATCH_QA_DEVICES+x}" != x ] ||
+         printf '%s\n' "$1" | grep -Eq '^([[:alnum:]]{8,}|[0-9.]+:[0-9]+)$'; then
+        deny "android device is not an emulator: $1"
+      fi;; esac
+  fi
+}
+expect=
+for arg do
+  if [ -n "$ambiguous" ]; then
+    case $arg in -*) ambiguous=;; *) deny "ambiguous option: $ambiguous";; esac
+  fi
+  if [ -n "$expect" ]; then
+    case $expect in target|serial) check_target "$arg" "$expect";; esac
+    expect=; continue
+  fi
+  case $arg in
+    --device|--udid) expect=target; continue;;
+    --serial) expect=serial; continue;;
+    --device=*|--udid=*) check_target "${arg#*=}" target; continue;;
+    --serial=*) check_target "${arg#*=}" serial; continue;;
+    --config|--session|--level|--activity|--launch-console|--launch-args|--timeout|--wait|--surface|--metro-host|--metro-port|--bundle-url|--launch-url|--os|--image-tag|--device-mode|--device-baseline) expect=value; continue;;
+    --platform) expect=platform; continue;;
+    --platform=*) continue;;
+    --json|--foreground|--relaunch|--force|--overwrite|--no-record|--test-ime|--no-test-ime|--no-post-gesture-stabilization|--physical) continue;;
+    --*=*) continue;;
+    --*) [ -z "$app" ] && ambiguous=$arg; continue;;
+    -*) continue;;
+  esac
+  if [ -z "$command" ]; then
+    command=$arg
+    case $command in install|reinstall|uninstall|push) deny "$command is blocked";; esac
+  elif [ "$command" = open ] || [ "$command" = launch ]; then
+    [ -n "$app" ] || app=$arg
+  fi
+done
+[ -z "$expect" ] || deny "missing option value"
+if [ "${DISPATCH_QA_DEVICES+x}" = x ] && [ -z "$selected" ]; then
+  deny "explicit device target required when DISPATCH_QA_DEVICES is set"
+fi
+case $command in open|launch) :;; *) command=;; esac
+if [ -n "$command" ]; then
+  [ -n "$app" ] && allowed "$apps" "$app" || deny "app is not allowed: ${app:-<missing>}"
+fi
+[ -n "$real" ] || { echo "QA_GUARD: real agent-device not found" >&2; exit 127; }
+exec "$real" "$@"

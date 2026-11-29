@@ -1,6 +1,6 @@
 ---
 name: agent-orchestrator
-description: Orchestrate external coding agents (codex gpt-6.2-sol / gpt-6.2-astra / gpt-6.1-terra, pi MiniMax-M3) through an OpenSpec round — proposal, two-reviewer red team, code, self review, two independent reviews, adjudication, real test — with every run audited. Use when the user asks Claude to act as orchestrator, delegate coding to codex/pi, "let the agents do it", or run a feature/fix through the full OpenSpec + review pipeline.
+description: Orchestrate external coding agents (codex gpt-6.1-terra; pi MiniMax-M3 only on explicit request) through an OpenSpec round — proposal, two-reviewer red team, code, self review, two independent reviews, adjudication, real test — with every run audited. Use when the user asks Claude to act as orchestrator, delegate coding to codex/pi, "let the agents do it", or run a feature/fix through the full OpenSpec + review pipeline.
 ---
 
 # Agent orchestrator
@@ -17,19 +17,15 @@ Consult the project's capability probes and audit lessons. Re-check the roster w
 Claude spends tokens only on
 decisions: briefs, adjudication, final gate. Exploration, drafting, reading large logs, coding, reviewing and
 distilling go to agents. Read agents' `out.md` reports and diffs, using the gap matrix for independent reviews.
-If codex and pi are both unavailable, mark the round BLOCKED and ask the owner.
+If Terra is unavailable, mark the round BLOCKED and ask the owner. Use pi only on explicit user request, never as an automatic fallback.
 
 ## Roster
 
 | Role | Agent / model | Launch |
 |---|---|---|
-| Exploration, repo Q&A, OpenSpec draft, hard implementation, reviewer | codex `gpt-6.2-sol` | brief says: smallest diff, no new abstractions (Sol overengineers) |
-| Normal implementation, fixes, UI / visual / browser verification, reviewer | codex `gpt-6.1-terra` | effort `low` for small tasks, `medium` default |
-| Escalation: Sol failed twice, review loop failed twice, security / auth / money, cross-repo design | codex `gpt-6.2-astra` | costs ~4x Sol quota; name the reason in the brief |
-| Red team, independent reviewer, parallel worker on a fully specified task | pi `minimax/MiniMax-M3` | verify every "done" against artifacts; findings are verbose, filter them |
+| All Codex roles: exploration, proposal, implementation, review, red team, collation, UI QA and distil | codex `gpt-6.1-terra` | effort `low` for small tasks, `medium` default |
 
-Not used: opencode, gpt-6-luna, gpt-6.1-sol, gpt-6.2-astra as a default. Report an unavailable runtime with its exact
-error and mark the round BLOCKED; never fall through to an undeclared agent.
+Use pi only on explicit user request. Repeated failures or blockers go to the owner for a decision; never switch models automatically. Report an unavailable runtime with its exact error and mark the round BLOCKED.
 
 ## Launch: `scripts/dispatch.sh`
 
@@ -55,6 +51,26 @@ requested model with `MODEL_UNVERIFIED`. For pi, dispatch passes `--model` and r
 with `minimax/` added if unqualified.
 Dispatch flags read-mode worktree changes and writes a `.kv` record.
 
+Use `--access qa` with Codex for mobile simulator or emulator QA. It has read-mode scratch,
+report, checkout snapshot and `--keep-tmp` behavior, with workspace-write sandbox network access
+and writable scratch plus existing `~/.agent-device`, `~/Library/Developer`, `~/.android`,
+and `~/Library/Logs/CoreSimulator`. The audit records `access=qa`; pi does not support it.
+PATH guards block agent-device install/reinstall/uninstall/push, restrict open/launch apps via
+`DISPATCH_QA_APPS` (comma-separated; default: `co.camra.timeshel,Timeshel,com.apple.Preferences,com.apple.mobileslideshow,com.android.settings`)
+and selected devices via `DISPATCH_QA_DEVICES` (comma-separated IDs or names). When set, every
+agent-device command must supply an explicit `--device`, `--udid`, or `--serial`, including commands
+using an existing session. Any `--serial` must start with `emulator-`; listed physical Android
+serials are denied even if allowlisted. QA config disables login shells and shell snapshots and puts
+the guard first on PATH for both launch methods. A temporary, read-only wrapper outside scratch applies
+the shell policy for both launchers and is removed when dispatch exits; herdr's zsh function invokes it
+by absolute path. The adb guard requires an emulator serial for device commands.
+
+These PATH guards are a tripwire against mistakes and naive prompt injection, not a security boundary:
+an agent can call the real binary by absolute path, a node entry, npx, xcrun simctl, or an absolute adb.
+The boundary is that simulators and emulators contain only the test app and test accounts, with no
+banking or wallet apps or real credentials. Unplug physical devices or leave them unauthorized for adb
+during Android lanes. The checkout and listed device directories remain writable within the sandbox.
+
 ```bash
 D="$SKILL_DIR/scripts/dispatch.sh"
 # writer in an isolated worktree, visible in herdr
@@ -63,11 +79,11 @@ D="$SKILL_DIR/scripts/dispatch.sh"
 # send a correction to the author in the same session and worktree
 "$D" --round "$R" --il "$PROJECT_ROOT" --label code-2 --resume code-1 --agent codex --model gpt-6.1-terra --access write \
    --cwd <repo> --brief $R/briefs/code-2.md --phase code
-# read-only reviewer in a fresh detached checkout, visible in herdr
+# pi reviewer only on explicit user request, in a fresh detached checkout
 "$D" --round "$R" --il "$PROJECT_ROOT" --label rev-pi --agent pi --model minimax/MiniMax-M3 --access read \
    --cwd <review-worktree> --brief $R/briefs/review.md --phase review
 # explicit fallback when herdr is unavailable
-"$D" --round "$R" --label rev-exec --agent codex --model gpt-6.2-sol --access read --via exec \
+"$D" --round "$R" --label rev-exec --agent codex --model gpt-6.1-terra --access read --via exec \
    --cwd <review-worktree> --brief $R/briefs/review.md --phase review
 ```
 
@@ -139,7 +155,7 @@ D="$SKILL_DIR/scripts/dispatch.sh"
   worktree and branch. A missing tab reports `RESUME_REFUSED:tab_gone`. Pass the original source checkout
   as `--cwd`. The new brief has its own run marker, timeout, report
   and audit. The record includes `resumed_from`.
-  Dispatch verifies the latest model in the live Codex session's rollout before prompting. A previous
+  Dispatch verifies the recorded model and all turn models in the live Codex session rollout before prompting; any non-Terra turn refuses resume. A previous
   `MODEL_UNVERIFIED` record or an unavailable live model (including pi) refuses resume. A refusal exits
   non-zero with `RESUME_REFUSED:<cause>`.
 - Before launching a new writer, dispatch closes the oldest idle writer tabs in the same round until
@@ -189,7 +205,7 @@ D="$SKILL_DIR/scripts/dispatch.sh"
 ## Pipeline
 
 **Fast lane is the default (owner, 2026-11-22).** For a feature with a clear spec and no data-write,
-permission, security or money risk: one Sol run (code + focused tests + one E2E pass) → one reviewer → Claude
+permission, security or money risk: one Terra run (code + focused tests + one E2E pass) → one reviewer → Claude
 decides → push. No OpenSpec, red team or mutations. Use the full pipeline below only for risky paths or an unclear
 design. Target ≤ 2 h from first dispatch to PR.
 - One round = one deliverable. A feature asked for mid-round becomes the next round; orchestration tooling changes
@@ -221,34 +237,31 @@ design. Target ≤ 2 h from first dispatch to PR.
 Each phase writes its artifacts into `$R` and ends with an audit record. Stop and ask the owner when scope or a
 product decision is unclear; do not let an agent guess it.
 
-1. **Explore** with Sol, read-only. It returns current behavior, affected files and symbols, tests, risks and open
+1. **Explore** with Terra, read-only. It returns current behavior, affected files and symbols, tests, risks and open
    questions. Claude reads the report and writes the proposal brief.
-2. **Proposal** by Sol, writing the OpenSpec change (proposal, design when needed, specs, tasks) per
+2. **Proposal** by Terra, writing the OpenSpec change (proposal, design when needed, specs, tasks) per
    `openspec-review-workflow`.
-3. **Red team**: at least two blind reviewers, read-only, in parallel. Default pi as the architecture adversary and
-   Terra as the delivery adversary. Apply the reviewer model rules in step 6. Then a debate pass: each
+3. **Red team**: at least two blind reviewers, read-only, in parallel. Use two separate fresh Terra sessions as architecture and delivery adversaries. Apply the independence rules in step 6. Then a debate pass: each
    reviewer gets the other's raw report and answers accept / rebut / amend. Claude builds the gap matrix, decides
-   every high and medium finding, and Sol fixes the artifacts. Loop until `openspec validate <change> --strict`
+   every high and medium finding, and Terra fixes the artifacts. Loop until `openspec validate <change> --strict`
    passes and no material finding is open; after 3 loops, escalate to the owner.
 4. **Code** per `agent-coder` in a worktree visible in herdr. Pick the coder from the roster. The round records
    the author. A failing probe before the fix is required for bug fixes.
-5. **Self review**: a fresh read-only run of the author model on its own diff, per `agent-reviewer`. The author then
+5. **Self review**: a fresh read-only Terra session on the author’s diff, per `agent-reviewer`. The author then
    fixes, or justifies in writing, every finding and leaves the work uncommitted. The codex sandbox blocks writes
    to `.git`. The orchestrator reviews `git status` and the diff, then commits locally on the worktree branch.
    This review commit stays local.
-6. **Independent review**: at least two reviewers per `agent-reviewer`, fresh sessions, read-only, in parallel, given
+6. **Independent review**: the risk-sized gate determines the reviewer count (two for the full pipeline), per `agent-reviewer`, fresh sessions, read-only, in parallel, given
    the brief, the OpenSpec specs and tasks, and the diff but never the self review or each other's output. Each
    reviewer states `implemented`, `missing`, or `wrong` for every requirement and scenario. Give each reviewer a
    fresh detached checkout of the coder's commit with `git -C <repo> worktree add --detach <il>/<repo>-rv-<label> <sha>` and remove
-   it afterwards. Reviewer models never include the author model, and at least one reviewer is from the other
-   family. The default is pi plus another codex model for a codex author, and Sol plus Terra for a pi author.
-   For security, auth or money, include Astra unless Astra authored the work, in which case use Sol plus pi.
+   it afterwards. Use separate fresh Terra reviewer sessions, distinct from the author session. The author cannot approve its own work.
 7. **Adjudicate** (Claude, per `agent-adjudicator`): first, Terra in read mode collates both raw reviews into one
    gap matrix. Deduplicate findings and record agreement or disagreement with file:line references. Claude reads
    the matrix and opens raw reports only for disagreements. Verify each finding against code and evidence and run
    it when two reviewers disagree; the vote does not decide. Check the author's written justifications for self-review
    findings. Record any `SEND BACK WITH <items>` in `$R/decision.md`. A send-back goes to the coder, then back to
-   self review (step 5) and independent review (step 6). Two send-backs on the same item → re-assign the coder to Astra.
+   self review (step 5) and independent review (step 6). Two send-backs on the same item → escalate to the owner for a decision.
 8. **Real test**: run the repo's own gates and an end-to-end check of the actual behavior. Terra drives UI and browser
    checks; img2threejs visual work follows its screenshot gate. Claude reads the outputs itself and saves them to
    `$R/evidence/`, mapping every OpenSpec scenario to evidence. Re-run `openspec validate <change> --strict`
@@ -269,7 +282,7 @@ product decision is unclear; do not let an agent guess it.
    checkouts, and remove `<repo>-wt-<label>` and its
    `agent/<label>` branch. When removing a Codex worktree, also remove its exact `[projects."<wt>"]` trust
    entry from `~/.codex/config.toml` if present. Record the cleanup in `decision.md`.
-   Sol runs `agent-distil` on `$R`; Claude accepts or rejects each proposed lesson and skill diff; accepted lessons go
+   Terra runs `agent-distil` on `$R`; Claude accepts or rejects each proposed lesson and skill diff; accepted lessons go
    to `agent-audit/lessons.md` with the round link.
 
 ## Audit
@@ -293,7 +306,7 @@ resuming the run, or closing its tab or worktree.
 After every verdict, run `--decide`:
 
 ```zsh
-"$D" --decide --round "$R" --label review-decision --of rev-sol,rev-pi \
+"$D" --decide --round "$R" --label review-decision --of rev-terra-1,rev-terra-2 \
   --verdict send-back --findings 3 --accepted 2 --note "Two findings require fixes"
 ```
 
