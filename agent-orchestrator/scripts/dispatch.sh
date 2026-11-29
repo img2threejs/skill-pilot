@@ -289,7 +289,7 @@ if (( ${+o[--close]} )); then
   exit 0
 fi
 if (( ${+o[--cleanup]} )); then
-  [[ -n ${o[--round]:-} ]] && valid_round "${o[--round]}" && (( ${#o} == 2 + ${+o[--no-distil]} )) || {
+  [[ -n ${o[--round]:-} ]] && valid_round "${o[--round]}" && (( ${#o} == 2 + ${+o[--no-distil]} && $# == 0 )) || {
     echo "usage: dispatch.sh --round <round_dir> --cleanup [--no-distil <reason>]" >&2; exit 2
   }
   round=${o[--round]:a} label=cleanup
@@ -301,17 +301,19 @@ if (( ${+o[--cleanup]} )); then
     [[ $(kv_value "$record" phase) == distil && $(kv_value "$record" outcome) == pass &&
        -n $(kv_value "$record" verified_done) ]] && distilled=1
   done
-  if [[ -z $distilled ]] && ! grep -q '^Distil skipped: ' "$round/decision.md" 2>/dev/null; then
-    reason=${o[--no-distil]:-}
+  skip_line=
+  if [[ -z $distilled ]] && ! grep -q '^Distil skipped: .*[^[:space:]]' "$round/decision.md" 2>/dev/null; then
+    reason=${${o[--no-distil]:-}#=}
     [[ -n ${reason//[[:space:]]/} && $reason != *[[:cntrl:]]* ]] || {
       echo "cleanup refused: no decided distil run in $round/runs (run agent-distil, then --decide --of <label>), or pass --no-distil <reason>" >&2
       exit 2
     }
-    print -r -- "Distil skipped: $reason" >> "$round/decision.md" || exit 2
+    skip_line="Distil skipped: $reason"
   fi
   for record in $records; do
     [[ $(kv_value "$record" outcome) == running ]] && { echo "cleanup refused: $(kv_value "$record" label) is still running" >&2; exit 2; }
   done
+  [[ -z $skip_line ]] || print -r -- "$skip_line" >> "$round/decision.md" || exit 2
   typeset -A seen busy
   kept=0
   # A checkout may be shared with another round; never remove one a running record uses.
