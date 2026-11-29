@@ -278,7 +278,13 @@ product decision is unclear; do not let an agent guess it.
    `$R/decision.md` only after the real test and validation pass.
 9. **Close**: aside from the local review commit in step 5, code repo commits, pushes, PRs and merges require
    the owner's approval. Follow the project's commit attribution policy.
-   **Clean up when the task is done** (owner, 2026-11-22): once the round's work is merged or pushed, run
+   **Distil before cleanup** (owner, 2026-11-29; 0 distil runs in ~390 audited runs before this gate): dispatch a
+   Terra read run with `--phase distil` on `$R` per `agent-distil`. Claude accepts or rejects each proposed lesson
+   and skill diff, then records it with `"$D" --decide --round "$R" --of <distil-label> --verdict accept|reject ...`.
+   Accepted lessons go to `agent-audit/lessons.md` with the round link; accepted skill diffs go through the normal
+   review and owner approval. `--cleanup` refuses a round with no passing, decided `distil` run unless it gets
+   `--no-distil "<reason>"`, which appends `Distil skipped: <reason>` to `decision.md`; later cleanups accept that line.
+   **Clean up when the task is done** (owner, 2026-11-22): once the round's work is merged or pushed and distilled, run
    `"$D" --round "$R" --cleanup`. It closes writer tabs, moves each writer worktree's `.omc` evidence and
    `AGENT_REPORT.md` and any untracked files to `$R/evidence/`, removes the worktree and its `agent/<label>` branch, and removes the clean
    detached `*-rv-*` review checkouts the round used. A branch counts as landed when another branch contains it
@@ -291,8 +297,6 @@ product decision is unclear; do not let an agent guess it.
    checkouts, and remove `<repo>-wt-<label>` and its
    `agent/<label>` branch. When removing a Codex worktree, also remove its exact `[projects."<wt>"]` trust
    entry from `~/.codex/config.toml` if present. Record the cleanup in `decision.md`.
-   Terra runs `agent-distil` on `$R`; Claude accepts or rejects each proposed lesson and skill diff; accepted lessons go
-   to `agent-audit/lessons.md` with the round link.
 
 ## Audit
 
