@@ -12,6 +12,7 @@
 #   After the round's work is merged or pushed: closes writer tabs, moves each writer worktree's .omc
 #   evidence to <round>/evidence/<label>.omc, removes the worktree and its agent/<label> branch, and removes
 #   clean detached *-rv-* review checkouts used by the round. Keeps anything dirty, running or unpushed.
+#   Refuses cleanup when active lessons exceed 40 non-blank lines, including with --no-distil.
 # dispatch.sh --decide --round <round_dir> --label <label> --of <labels> --verdict <verdict>
 #             --findings <n> --accepted <n> [--note <text>]
 # Herdr launches require --il or HERDR_IL_PATH. Missing both gives HERDR_IL_REQUIRED (exit 2).
@@ -293,6 +294,19 @@ if (( ${+o[--cleanup]} )); then
     echo "usage: dispatch.sh --round <round_dir> --cleanup [--no-distil <reason>]" >&2; exit 2
   }
   round=${o[--round]:a} label=cleanup
+  lessons=
+  if [[ -n ${DISPATCH_AUDIT_DIR:-} ]]; then
+    lessons=$DISPATCH_AUDIT_DIR/lessons.md
+  elif [[ ${round:h:t} == rounds ]]; then
+    lessons=${round:h:h}/lessons.md
+  fi
+  if [[ -n $lessons && -f $lessons ]]; then
+    lesson_count=$(awk '/[^[:space:]]/ { n++ } END { print n+0 }' "$lessons")
+    if (( lesson_count > 40 )); then
+      print -ru2 -- "cleanup refused: $lessons has $lesson_count non-blank lines (cap 40); move enforced lessons to lessons-archive.md"
+      exit 2
+    fi
+  fi
   sweep_audit_records
   records=($round/runs/*.kv(N))
   # A round closes only after a distil run Claude has decided on, or a recorded reason to skip it.

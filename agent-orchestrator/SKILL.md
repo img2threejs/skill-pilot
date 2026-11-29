@@ -9,7 +9,7 @@ Claude orchestrates and decides; external agents do the work. This skill binds t
 `agent-coder`, `agent-reviewer`, `agent-adjudicator`, `agent-distil` and `openspec-review-workflow` to the
 measured roster, launchers, budget and audit below. Read those skills when a phase names them.
 
-Consult the project's capability probes and audit lessons. Re-check the roster with
+Consult the project's capability probes. Re-check the roster with
 `agent-audit/scorecard.sh` from the project root before a round.
 
 ## Budget
@@ -201,7 +201,8 @@ D="$SKILL_DIR/scripts/dispatch.sh"
    Herdr runs need `--cwd` to be a git work tree inside `PROJECT_ROOT`. For a pi reader that needs no repository,
    use an empty git repository in the round, such as `$R/qa-cwd` created with `git init`. A checkout that contains
    `.agents/` makes pi try to write `~/.pi/agent/trust.json.lock`, which the read sandbox denies (`EPERM`, measured).
-1. Confirm the target repo inside the project root. Read its `AGENTS.md` /
+1. Read `agent-audit/lessons.md` once at round start; inline only lessons relevant to each brief's role or phase,
+   at most 5 lines per brief, never the whole file. Confirm the target repo inside the project root. Read its `AGENTS.md` /
    `CLAUDE.md` and any `reviewer-style-profiles.md`; inline the relevant rules into every brief, since agents start
    with empty context.
 2. Create the round at `$PROJECT_ROOT/agent-audit/rounds/<YYYY-MM-DD>-<slug>` and set `R` to that directory. Create `briefs/`, `reviews/`,
@@ -281,8 +282,11 @@ product decision is unclear; do not let an agent guess it.
    **Distil before cleanup** (owner, 2026-11-29; 0 distil runs in ~390 audited runs before this gate): dispatch a
    Terra read run with `--phase distil` on `$R` per `agent-distil`. Claude accepts or rejects each proposed lesson
    and skill diff, then records it with `"$D" --decide --round "$R" --of <distil-label> --verdict accept|reject ...`.
-   Accepted lessons go to `agent-audit/lessons.md` with the round link; accepted skill diffs go through the normal
-   review and owner approval. `--cleanup` refuses a round with no passing, decided `distil` run unless it gets
+   Accepted lessons go to `agent-audit/lessons.md` with the round link only until enforced by a script check or skill
+   rule; distil then moves them to `agent-audit/lessons-archive.md`, which is not read by default. Merge or retire
+   lessons to keep the active file at or under 40 non-blank lines. Accepted skill diffs go through the normal
+   review and owner approval. `--cleanup` refuses active lessons over 40 non-blank lines, even with `--no-distil`.
+   It also refuses a round with no passing, decided `distil` run unless it gets
    `--no-distil "<reason>"`, which appends `Distil skipped: <reason>` to `decision.md`; later cleanups accept that line.
    **Clean up when the task is done** (owner, 2026-11-22): once the round's work is merged or pushed and distilled, run
    `"$D" --round "$R" --cleanup`. It closes writer tabs, moves each writer worktree's `.omc` evidence and
